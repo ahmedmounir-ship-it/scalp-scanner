@@ -1,8 +1,6 @@
 name: scalp-scanner
 
 on:
-  schedule:
-    - cron: "*/30 * * * *"
   workflow_dispatch:
   pull_request:
     paths:
@@ -16,7 +14,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,8 +22,8 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
-      - name: Scan
+      - name: Scan once
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python scanner.py --loop ${{ github.event_name == 'pull_request' && '0' || '29' }}
+        run: python scanner.py
