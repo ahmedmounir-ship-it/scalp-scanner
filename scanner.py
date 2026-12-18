@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """
 M-R-M-H scalp scanner (1m + 3m) on OKX spot USDT pairs.
-LONG  = indicator buy_condition on the last CLOSED candle of BOTH 1m and 3m
-SHORT = indicator sell_condition on the last CLOSED candle of BOTH 1m and 3m
-"fresh" = signal is on the last closed candle and was NOT on the one before.
+Entry = the indicator line JUST TURNED blue (long) / red (short) on the last closed
+candle of BOTH 1m and 3m (on each timeframe it was the other colour before).
 
 Usage:
   python scanner.py                 # one scan
   python scanner.py --loop 29       # scan every minute for 29 minutes
-  python scanner.py --loose-3m      # 3m only needs to be active (not fresh)
 """
 import os, sys, time, argparse, threading
 from concurrent.futures import ThreadPoolExecutor
@@ -97,7 +95,7 @@ def rma(x, n):
 
 
 def signals(df):
-    """+1 buy_condition, -1 sell_condition, 0 none (per bar)."""
+    """(sig, fade): sig = +1 buy / -1 sell / 0 per bar; fade = the oscillator line."""
     o, h, l, c = df.open, df.high, df.low, df.close
     pc = c.shift(1)
     tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
@@ -118,7 +116,6 @@ def signals(df):
     mid = c.rolling(BB_LEN).mean()
     sd = c.rolling(BB_LEN).std(ddof=0)
     width = (2 * BB_MULT * sd) / mid * 100
-
     src = (o + h + l + c) / 4
     basis = src.rolling(BB_LEN).mean()
     dev = BB_MULT * src.rolling(BB_LEN).std(ddof=0)
@@ -128,21 +125,30 @@ def signals(df):
 
     buy = (bb == 1) & (state == 1) & wide
     sell = (bb == -1) & (state == -1) & wide
-    return np.where(buy, 1, np.where(sell, -1, 0))
+    sig = np.where(buy, 1, np.where(sell, -1, 0))
+    fade = np.zeros(len(sig))
+    f = 0.0
+    for i, v in enumerate(sig):                 # Pine fadeSignal (10% decay per bar)
+        f = float(v) if v != 0 else f * 0.9
+        fade[i] = f
+    return sig, fade                            # fade > 0 = blue line, < 0 = red line
 
 
-def last_state(sig):
-    """(direction on last closed candle, is_fresh)"""
-    cur, prev = int(sig[-1]), int(sig[-2])
-    return cur, (cur != 0 and cur != prev)
+def turned(df):
+    """Direction (+1 blue / -1 red) if the line JUST changed colour on the last closed candle, else 0."""
+    sig, fade = signals(df)
+    cur = int(sig[-1])
+    if cur == 0 or fade[-2] * cur > 0:          # no signal, or line was already that colour
+        return 0, 0.0
+    return cur, float(fade[-1])
 
 
 def check_1m(inst):
     df = candles(inst, "1m")
     if df is None:
         return None
-    d, fresh = last_state(signals(df))
-    if d == 0 or not fresh:
+    d, _ = turned(df)
+    if d == 0:
         return None
     return inst, d, float(df.close.iloc[-1]), int(df.ts.iloc[-1])
 
@@ -152,12 +158,10 @@ def check_3m(args):
     df = candles(inst, "3m")
     if df is None:
         return None
-    d3, fresh3 = last_state(signals(df))
+    d3, _ = turned(df)
     if d3 != d1:
         return None
-    if not fresh3 and not LOOSE_3M:
-        return None
-    return inst, d1, price, ts, fresh3
+    return inst, d1, price, ts
 
 
 def scan(top, min_vol):
@@ -168,7 +172,6 @@ def scan(top, min_vol):
     return len(coins), hits
 
 
-
 def tg(text):
     tok, chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not tok or not chat:
@@ -177,20 +180,18 @@ def tg(text):
     try:
         r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
                           json={"chat_id": chat, "text": text}, timeout=10)
-        if r.ok:
-            print("Telegram: sent", flush=True)
-        else:
-            print(f"Telegram error {r.status_code}: {r.text[:200]}", flush=True)
+        print("Telegram: sent" if r.ok else f"Telegram error {r.status_code}: {r.text[:200]}", flush=True)
     except Exception as e:
-        print(f"Telegram failed: {type(e).__name__}", flush=True)
+        print("Telegram exception:", type(e).__name__, flush=True)
 
 
 def fmt(hit):
-    inst, d, price, ts, fresh3 = hit
+    inst, d, price, ts = hit
     side = "🟢 LONG" if d == 1 else "🔴 SHORT"
+    col = "BLUE" if d == 1 else "RED"
     t = time.strftime("%H:%M:%S", time.gmtime(ts / 1000 + 60))
     return (f"{side} {inst}\nPrice {price:g}\n"
-            f"1m: NEW ✓   3m: {'NEW' if fresh3 else 'active'} ✓\n"
+            f"1m line just turned {col} ✓\n3m line just turned {col} ✓\n"
             f"1m candle closed {t} UTC")
 
 
@@ -199,8 +200,6 @@ def run_once(args, seen):
     n, hits = scan(args.top, args.min_vol)
     stamp = time.strftime("%H:%M:%S", time.gmtime())
     print(f"[{stamp}] scanned {n} coins in {time.time()-t0:.1f}s -> {len(hits)} hit(s)", flush=True)
-    if not hits:
-        tg(f"Scan {stamp} UTC: no coin has a new 1m+3m signal.")
     for h in hits:
         key = (h[0], h[1], h[3])
         if key in seen:
@@ -209,17 +208,16 @@ def run_once(args, seen):
         msg = fmt(h)
         print(msg + "\n", flush=True)
         tg(msg)
+    if not hits:
+        tg(f"Scan {stamp} UTC: no coin just flipped on both 1m and 3m.")
 
 
 def main():
-    global LOOSE_3M
     ap = argparse.ArgumentParser()
     ap.add_argument("--loop", type=float, default=0, help="minutes to keep scanning (0 = once)")
     ap.add_argument("--top", type=int, default=250, help="top N coins by 24h volume")
     ap.add_argument("--min-vol", type=float, default=300_000, help="min 24h USDT volume")
-    ap.add_argument("--loose-3m", action="store_true", help="3m only needs to be active, not fresh")
     args = ap.parse_args()
-    LOOSE_3M = args.loose_3m
 
     seen = set()
     if args.loop <= 0:
@@ -235,6 +233,5 @@ def main():
         run_once(args, seen)
 
 
-LOOSE_3M = False
 if __name__ == "__main__":
     main()
