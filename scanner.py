@@ -172,12 +172,17 @@ def scan(top, min_vol):
 def tg(text):
     tok, chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not tok or not chat:
+        print("Telegram: secrets missing", flush=True)
         return
     try:
-        requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
-                      json={"chat_id": chat, "text": text}, timeout=10)
-    except Exception:
-        pass
+        r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                          json={"chat_id": chat, "text": text}, timeout=10)
+        if r.ok:
+            print("Telegram: sent", flush=True)
+        else:
+            print(f"Telegram error {r.status_code}: {r.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"Telegram failed: {type(e).__name__}", flush=True)
 
 
 def fmt(hit):
@@ -194,6 +199,8 @@ def run_once(args, seen):
     n, hits = scan(args.top, args.min_vol)
     stamp = time.strftime("%H:%M:%S", time.gmtime())
     print(f"[{stamp}] scanned {n} coins in {time.time()-t0:.1f}s -> {len(hits)} hit(s)", flush=True)
+    if not hits:
+        tg(f"Scan {stamp} UTC: no coin has a new 1m+3m signal.")
     for h in hits:
         key = (h[0], h[1], h[3])
         if key in seen:
